@@ -171,13 +171,8 @@ def main(args):
             pred_val = extract_number(pred_text)
             gt_val = extract_number(gt)
 
-            # HOMO values are always negative (electron energy below vacuum)
-            # Fix sign if model predicts positive for HOMO
-            if target == "esol" and pred_val is not None and pred_val > 0:
-                pred_val = -pred_val
-
-            # Filter out unreasonable predictions (QM9 values typically in -0.5 to 0.5 range)
-            if pred_val is not None and abs(pred_val) > 10.0:
+            # Filter out unreasonable predictions 
+            if pred_val is not None and abs(pred_val) > 11.0:
                 pred_val = None
 
             rec = {

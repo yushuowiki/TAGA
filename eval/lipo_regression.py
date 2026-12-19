@@ -173,8 +173,8 @@ def main(args):
             gt_val = extract_number(gt)
 
 
-            # Filter out unreasonable predictions (QM9 values typically in -0.5 to 0.5 range)
-            if pred_val is not None and pred_val < 5.0 and pred_val > 0:
+            # Filter out unreasonable predictions
+            if pred_val is not None and abs(pred_val) > 5.0:
                 pred_val = None
 
             rec = {
