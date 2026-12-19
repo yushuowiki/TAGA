@@ -6,18 +6,10 @@
 import sys
 sys.path.append(".")
 sys.path.append("./utils")
-from llama_flash_attn_monkey_patch import replace_llama_attn_with_flash_attn
 
-# import debugpy
-# try:
-#     # 5678 is the default attach port in the VS Code debug configurations. Unless a host and port are specified, host defaults to 127.0.0.1
-#     debugpy.listen(("localhost", 9501))
-#     print("Begain to debug...")
-#     debugpy.wait_for_client()
-# except Exception as e:
-#     pass
-
-replace_llama_attn_with_flash_attn()
+# vicuna & llama2 need; qwen and llama3 don't
+# from llama_flash_attn_monkey_patch import replace_llama_attn_with_flash_attn
+# replace_llama_attn_with_flash_attn()
 
 # from train import _train
 from train import _train

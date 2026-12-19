@@ -28,14 +28,16 @@ import transformers
 
 from utils.constants import IGNORE_INDEX, DEFAULT_GRAPH_TOKEN, DEFAULT_GRAPH_START_TOKEN, DEFAULT_GRAPH_END_TOKEN, DEFAULT_GRAPH_PAD_ID
 from torch.utils.data import Dataset
-from .llaga_trainer import LLaGATrainer #Add $.$ for viz. Note: Remove.
+from llaga_trainer import LLaGATrainer
 
 from model import *
 
 import random
 from tqdm import trange
 from utils import conversation as conversation_lib
-
+from utils.utils import tokenizer_graph_token
+import scipy.sparse as sp
+import numpy as np
 
 def set_seed_deterministic(seed=42):
     """set seed"""
@@ -46,10 +48,6 @@ def set_seed_deterministic(seed=42):
     torch.cuda.manual_seed_all(seed)
     os.environ['PYTHONHASHSEED'] = str(seed)
     print(f"[Seed] All seeds set to {seed}")
-from utils.utils import tokenizer_graph_token
-import scipy.sparse as sp
-import numpy as np
-
 
 local_rank = None
 
@@ -71,12 +69,12 @@ class ModelArguments:
     mm_use_graph_patch_token: bool = field(default=True)
     tune_graph_tower: bool = field(default=False)
     graph_pretrained: Optional[str] = field(default=None)
-    graph_tower: Optional[str] = field(default='neuralfp') # type of graph encoder
-    fp_length: int = field(default=32) #c
-    fp_depth: int = field(default=3) #L
-    conv_width: float = field(default=150) #d
-    use_fp_score_weight: bool = field(default=False) # w or w/o S
-    fp_fusion_mode: str = field(default='none') # weighted method: none, softmax_weight, sigmoid_weight, direct_weight
+    graph_tower: Optional[str] = field(default='neuralfp') 
+    fp_length: int = field(default=32) 
+    fp_depth: int = field(default=3) 
+    conv_width: float = field(default=150) 
+    use_fp_score_weight: bool = field(default=False)
+    fp_fusion_mode: str = field(default='none')
     # init_scale: float = field(default=0.02)
 
 
@@ -191,11 +189,12 @@ def find_all_linear_names(model):
     return list(lora_module_names)
 
 ### important
+### important
 def safe_save_model_for_hf_trainer(trainer: transformers.Trainer,
                                    output_dir: str):
     """Collects the state dict and dump to disk."""
 
-    # with tune_mm_mlp_adapter - save mm_projector
+    # save mm_projector
     if getattr(trainer.args, "tune_mm_mlp_adapter", False):
         # Only save Adapter
         keys_to_match = ['mm_projector']
@@ -332,9 +331,6 @@ def _add_speaker_and_signal(header, source, get_conversation=True):
             conversation += sentence["value"]
     conversation += BEGIN_SIGNAL
     return conversation
-
-
-
 
 
 def preprocess_llama_2(
@@ -567,6 +563,186 @@ def preprocess_mpt(
         labels=targets,
     )
 
+#qwen2.5
+def preprocess_qwen(
+    sources,
+    tokenizer: transformers.PreTrainedTokenizer,
+    has_graph: bool = False
+) -> Dict:
+    conv = conversation_lib.default_conversation.copy()
+    roles = {"human": conv.roles[0], "gpt": conv.roles[1]}
+
+    # Apply prompt templates
+    conversations = []
+    for i, source in enumerate(sources):
+        if roles[source[0]["from"]] != conv.roles[0]:
+            # Skip the first one if it is not from human
+            source = source[1:]
+
+        conv.messages = []
+        for j, sentence in enumerate(source):
+            role = roles[sentence["from"]]
+            assert role == conv.roles[j % 2], f"{i}"
+            conv.append_message(role, sentence["value"])
+        conversations.append(conv.get_prompt())
+
+    # Tokenize conversations
+    if has_graph:
+        # graph tokenization
+        input_ids = torch.stack([tokenizer_graph_token(prompt, tokenizer, return_tensors='pt') for prompt in conversations], dim=0)
+    else:
+        # text tokenization
+        input_ids = tokenizer(
+            conversations,
+            return_tensors="pt",
+            padding="longest",
+            max_length=tokenizer.model_max_length,
+            truncation=True,
+        ).input_ids
+
+    targets = input_ids.clone()
+
+    # ensure Qwen sep_style
+    assert conv.sep_style == conversation_lib.SeparatorStyle.MPT
+
+    # Mask targets
+    sep = conv.sep + conv.roles[1]
+    for conversation, target in zip(conversations, targets):
+        total_len = target.shape[0]
+      # total_len = int(target.ne(tokenizer.pad_token_id).sum())
+
+        rounds = conversation.split(conv.sep)
+        re_rounds = [conv.sep.join(rounds[:3])] # system + user + gpt
+        for conv_idx in range(3, len(rounds), 2):
+            re_rounds.append(conv.sep.join(rounds[conv_idx:conv_idx+2]))    # user + gpt
+        cur_len = 0
+        target[:cur_len] = IGNORE_INDEX
+        for i, rou in enumerate(re_rounds):
+            if rou == "":
+                break
+
+            parts = rou.split(sep)
+            if len(parts) != 2:
+                break
+            parts[0] += sep
+            
+            if has_graph:
+                round_len = len(tokenizer_graph_token(rou, tokenizer)) + len(tokenizer_graph_token(conv.sep, tokenizer))
+                instruction_len = len(tokenizer_graph_token(parts[0], tokenizer))
+            else:
+                round_len = len(tokenizer(rou).input_ids) + len(tokenizer(conv.sep).input_ids)
+                instruction_len = len(tokenizer(parts[0]).input_ids)
+
+            # mask human input
+            target[cur_len : cur_len + instruction_len] = IGNORE_INDEX
+
+            cur_len += round_len
+        target[cur_len:] = IGNORE_INDEX
+
+        if cur_len < tokenizer.model_max_length:
+            if cur_len != total_len:
+                target[:] = IGNORE_INDEX
+                print(
+                    f"WARNING: tokenization mismatch: {cur_len} vs. {total_len}."
+                    f" (ignored)"
+                )
+
+    return dict(
+        input_ids=input_ids,
+        labels=targets,
+    )
+
+# llama3-8B-instruct
+def preprocess_llama_3(
+    sources,
+    tokenizer: transformers.PreTrainedTokenizer,
+    has_graph: bool = False
+) -> Dict:
+    conv = conversation_lib.default_conversation.copy()
+    roles = {"human": conv.roles[0], "gpt": conv.roles[1]}
+
+    # 1. construct prompt
+    conversations = []
+    for i, source in enumerate(sources):
+        if roles[source[0]["from"]] != conv.roles[0]:
+            source = source[1:]
+
+        conv.messages = []
+        for j, sentence in enumerate(source):
+            role = roles[sentence["from"]]
+            conv.append_message(role, sentence["value"])
+        conversations.append(conv.get_prompt())
+
+    # 2. Tokenize and preprocess
+    if has_graph:
+        #save BOS (128000)
+        input_ids = torch.stack([tokenizer_graph_token(prompt, tokenizer, return_tensors='pt') for prompt in conversations], dim=0)
+    else:
+        input_ids = tokenizer(
+            conversations,
+            return_tensors="pt",
+            padding="longest",
+            max_length=tokenizer.model_max_length,
+            truncation=True,
+        ).input_ids
+
+    targets = input_ids.clone()
+
+    # 3. Compute mask
+    for i, (conversation, target) in enumerate(zip(conversations, targets)):
+        total_len = target.shape[0]
+
+        # MPT style：System <|eot_id|> User <|eot_id|> Assistant <|eot_id|>
+        sep = conv.sep
+        rounds = conversation.split(sep)
+        
+        cur_len = 1
+        target[:cur_len] = IGNORE_INDEX
+        
+        for j, rou in enumerate(rounds):
+            if rou == "":
+                break
+            
+            rou_with_sep = rou + sep
+            
+            if has_graph:
+                round_len = len(tokenizer_graph_token(rou_with_sep, tokenizer)) - 1
+            else:
+                round_len = len(tokenizer(rou_with_sep).input_ids) - 1
+            
+            if round_len <= 0:
+                continue
+            # j=0:System, j=1:User, j=2:Assistant, j=3:User...
+            is_assistant = (j > 0 and j % 2 == 0)
+            
+            if not is_assistant:
+
+                target[cur_len : cur_len + round_len] = IGNORE_INDEX
+            else:
+                #  Assistant
+                role_str = conv.roles[1]
+                if has_graph:
+                    instruction_len = len(tokenizer_graph_token(role_str, tokenizer)) - 1
+                else:
+                    instruction_len = len(tokenizer(role_str).input_ids) - 1
+                
+                target[cur_len : cur_len + instruction_len] = IGNORE_INDEX
+            
+            cur_len += round_len
+        
+        # Padding
+        target[cur_len:] = IGNORE_INDEX
+
+        # Validate
+        if cur_len < tokenizer.model_max_length:
+            if cur_len != total_len:
+                print(f"DEBUG: sample {i} | cur_len: {cur_len} | total_len: {total_len}")
+                print(f"WARNING: tokenization mismatch: {cur_len} vs. {total_len}. (ignored)")
+
+    return dict(
+        input_ids=input_ids,
+        labels=targets,
+    )
 
 
 def preprocess(
@@ -581,12 +757,19 @@ def preprocess(
     3. Tokenize the concatenated conversation;
     4. Make a deepcopy as the target. Mask human words with IGNORE_INDEX.
     """
+
+    # print(f"Conversation version: {conversation_lib.default_conversation.version}")
+
     if conversation_lib.default_conversation.sep_style == conversation_lib.SeparatorStyle.LLAMA_2:
         return preprocess_llama_2(sources, tokenizer, has_graph=has_graph)
     if conversation_lib.default_conversation.version.startswith("v1"):
         return preprocess_v1(sources, tokenizer, has_graph=has_graph)
+    if conversation_lib.default_conversation.version == "qwen":
+        return preprocess_qwen(sources, tokenizer, has_graph=has_graph)
     if conversation_lib.default_conversation.version == "mpt":
         return preprocess_mpt(sources, tokenizer)
+    if conversation_lib.default_conversation.version == "llama_3":
+        return preprocess_llama_3(sources, tokenizer, has_graph=has_graph)
     # add end signal and concatenate together
     conversations = []
     for source in sources:
@@ -629,16 +812,13 @@ class LazySupervisedGraphDataset(Dataset):
         for d, dataset in enumerate(self.use_dataset):
             repeat=1
             if "." in dataset:
-                # bbbp: use bbbp dataset
-                # bbbp.3: repeat bbbp 3 times
+                # cora: use cora dataset
+                # cora.3: repeat cora 3 times
                 ds=dataset.split('.')
                 repeat=int(ds[1])
                 dataset=ds[0]
 
-            # # train
-            # data_path = os.path.join('dataset', f"{dataset}/{dataset}_train.jsonl")
-            # visualization
-            data_path = os.path.join('dataset', f"{dataset}/{dataset}_test.jsonl")
+            data_path = os.path.join('dataset', f"{dataset}/{dataset}_train.jsonl")
             print(f"Load datasets from data_path {dataset}...")
 
             self.use_task = data_args.use_task.split('-')
@@ -730,46 +910,41 @@ class DataCollatorForSupervisedDataset(object):
     def __call__(self, instances: Sequence[Dict]) -> Dict[str, torch.Tensor]:
         input_ids, labels = tuple([instance[key] for instance in instances]
                                   for key in ("input_ids", "labels"))
+
+        # Qwen-specific
+        pad_token_id = self.tokenizer.pad_token_id
+        if pad_token_id is None:
+            if self.tokenizer.eos_token_id is not None:
+                pad_token_id = self.tokenizer.eos_token_id
+                self.tokenizer.pad_token_id = pad_token_id 
+                self.tokenizer.pad_token = self.tokenizer.eos_token 
+                logging.warning(f"Collator: Set pad_token_id to eos_token_id: {pad_token_id}")
+            else:
+                raise ValueError("tokenizer.eos_token_id is None, cannot set pad_token_id")
+
         input_ids = torch.nn.utils.rnn.pad_sequence(
             input_ids,
             batch_first=True,
-            padding_value=self.tokenizer.pad_token_id)
-        labels = torch.nn.utils.rnn.pad_sequence(labels,
-                                                 batch_first=True,
-                                                 padding_value=IGNORE_INDEX)
+            padding_value=pad_token_id  # updated id
+        )
+        labels = torch.nn.utils.rnn.pad_sequence(
+            labels,
+            batch_first=True,
+            padding_value=IGNORE_INDEX
+        )
         input_ids = input_ids[:, :self.tokenizer.model_max_length]
         labels = labels[:, :self.tokenizer.model_max_length]
         batch = dict(
             input_ids=input_ids,
             labels=labels,
-            attention_mask=input_ids.ne(self.tokenizer.pad_token_id),
+            attention_mask=input_ids.ne(pad_token_id), 
         )
 
         if 'smiles' in instances[0]:
             smiles = [instance['smiles'] for instance in instances]
             batch['smiles'] = smiles
-            
 
         return batch
-
-
-def get_dataset_size(data_args) -> int:
-    """Quick count of dataset size for adaptive MoE configuration."""
-    total_size = 0
-    use_dataset = data_args.use_dataset.split('-')
-    for dataset in use_dataset:
-        if "." in dataset:
-            ds = dataset.split('.')
-            repeat = int(ds[1])
-            dataset = ds[0]
-        else:
-            repeat = 1
-        data_path = os.path.join('dataset', f"{dataset}/{dataset}_train.jsonl")
-        if os.path.exists(data_path):
-            with open(data_path, 'r') as f:
-                count = sum(1 for _ in f)
-            total_size += count * repeat
-    return total_size
 
 
 def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
@@ -782,7 +957,6 @@ def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
                 eval_dataset=None,
                 data_collator=data_collator)
 
-
 def _train():
     global local_rank
 
@@ -791,7 +965,6 @@ def _train():
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
     local_rank = training_args.local_rank
 
-    # seed
     set_seed_deterministic(training_args.seed)
 
     compute_dtype = (torch.float16 if training_args.fp16 else (torch.bfloat16 if training_args.bf16 else torch.float32))
@@ -819,11 +992,11 @@ def _train():
     #     model_args.mm_hidden_size += data_args.structure_embedding_dim
     # print(f"mm_hidden_size: {model_args.mm_hidden_size}")
 
-    # padding dimension
+    # dimention of fp
     if data_args.pretrained_embedding_type in ['20_1_1','20_1_4096']:
         model_args.mm_hidden_size = 1
     elif data_args.pretrained_embedding_type in ['20_m_4096']:
-        model_args.mm_hidden_size = 110 # Atom number constraint
+        model_args.mm_hidden_size = 110 # limit atom number
     elif data_args.pretrained_embedding_type in ["20_4_4096"]:
         model_args.mm_hidden_size = 4
     else:
@@ -934,6 +1107,26 @@ def _train():
             use_fast=False,
         )
 
+    # other_llm
+    # else:
+    #     tokenizer = transformers.AutoTokenizer.from_pretrained(
+    #         model_args.model_name_or_path,
+    #         cache_dir=training_args.cache_dir,
+    #         model_max_length=training_args.model_max_length,
+    #         padding_side="right",
+    #         # use_fast=False,
+    #         use_fast=True, # 针对qwen改为True,更快
+    #         trust_remote_code=True, # 针对qwen增加
+    #     )
+
+    #qwen padding is none
+    if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+            tokenizer.pad_token_id = tokenizer.eos_token_id
+            logging.warning(f"Set pad_token to eos_token: {tokenizer.pad_token} (id: {tokenizer.pad_token_id})")
+    else:
+        logging.warning(f"down pad_token: {tokenizer.pad_token} (id: {tokenizer.pad_token_id})")
+
     if model_args.version == "v0":
         if tokenizer.pad_token is None:
             smart_tokenizer_and_embedding_resize(
@@ -951,14 +1144,9 @@ def _train():
             conversation_lib.default_conversation = conversation_lib.conv_templates["vicuna_v1"]
 
     # if model_args.vision_tower is not None:
-    # Get dataset size for adaptive MoE
-    dataset_size = get_dataset_size(data_args)
-    print(f"Dataset size for adaptive MoE: {dataset_size}")
-
     model.get_model().initialize_graph_modules(
         model_args=model_args,
-        fsdp=training_args.fsdp,
-        dataset_size=dataset_size
+        fsdp=training_args.fsdp
     )
 
     data_args.is_multimodal = True
@@ -966,7 +1154,6 @@ def _train():
     model.config.tune_mm_mlp_adapter = training_args.tune_mm_mlp_adapter = model_args.tune_mm_mlp_adapter
     model.config.tune_graph_tower = training_args.tune_graph_tower = model_args.tune_graph_tower
 
-    ## unfreeze key components
     if model_args.tune_mm_mlp_adapter:
         model.requires_grad_(False)
         for p in model.get_model().mm_projector.parameters():
@@ -988,39 +1175,6 @@ def _train():
     model.config.use_fp_score_weight = model_args.use_fp_score_weight
     model.config.fp_fusion_mode = model_args.fp_fusion_mode
     model.initialize_graph_tokenizer(model_args, tokenizer=tokenizer)
-
-    # ============ print configs ============
-    if training_args.local_rank == 0 or training_args.local_rank == -1:
-        print("\n" + "="*60)
-        print("Model Parameter Statistics")
-        print("="*60)
-
-        # Total parameters
-        total_params = sum(p.numel() for p in model.parameters())
-        trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-
-        # Graph encoder 
-        graph_encoder_params = 0
-        if hasattr(model.get_model(), 'graph_tower') and model.get_model().graph_tower is not None:
-            graph_encoder_params = sum(p.numel() for p in model.get_model().graph_tower.parameters())
-
-        # Projector 
-        projector_params = 0
-        if hasattr(model.get_model(), 'mm_projector') and model.get_model().mm_projector is not None:
-            projector_params = sum(p.numel() for p in model.get_model().mm_projector.parameters())
-
-        # LLM (all - graph_encoder - projector)
-        llm_params = total_params - graph_encoder_params - projector_params
-
-        print(f"Total Parameters:      {total_params:,} ({total_params/1e6:.2f}M)")
-        print(f"Trainable Parameters:  {trainable_params:,} ({trainable_params/1e6:.2f}M)")
-        print(f"  - Graph Encoder:     {graph_encoder_params:,} ({graph_encoder_params/1e6:.2f}M)")
-        print(f"  - Projector:         {projector_params:,} ({projector_params/1e6:.2f}M)")
-        print(f"  - LLM Backbone:      {llm_params:,} ({llm_params/1e6:.2f}M)")
-        print(f"Projector Type:        {getattr(model.config, 'mm_projector_type', 'unknown')}")
-        print(f"Fusion Mode:           {getattr(model.config, 'fp_fusion_mode', 'none')}")
-        print("="*60 + "\n")
-    # ============================================
 
     if training_args.bits in [4, 8]: 
         from peft.tuners.lora import LoraLayer
