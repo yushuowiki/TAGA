@@ -1,4 +1,5 @@
 # MLP simpler version
+from model.graph_encoder.neuralFP import GraphClassifier, GraphConvNet
 import torch
 import os
 import io
@@ -9,9 +10,7 @@ from rdkit.Chem import Draw
 import matplotlib.pyplot as plt
 import PIL.Image
 
-
-from clitox import load_csv, GraphConvNet,GraphClassifier
-from neuralfingerprint.mol_graph import degrees
+degrees = [0, 1, 2, 3, 4, 5]
 
 
 # Plotting parameters
@@ -93,7 +92,45 @@ def draw_molecule_with_highlights(filename, smiles, highlight_atoms,
     print(f"Saved: {filename}")
 
 
-def plot(trained_model_weights_path, trained_classifier_weights_path, config, smiles, labels):
+# Toxicophore SMARTS templates used in the supplementary analysis.
+# You can also use any other SMARTS template of your choice.
+TOXICOPHORE_SMARTS = {
+    'sulfur': '[S]-[c]',
+    'fused': '[aR2]',
+    'sulfonate': '[#6]-S(=O)(=O)-[O,N]',
+    'aromatic_amine': '[#6]-[N;H2]',
+    'nitroarene': '[#6]-[N+](=O)[O-]',
+    'unsaturated_bond': '[#6]=[#6]-[C&$(C=O)]',
+}
+
+
+def compile_toxicophore_patterns():
+    """Compile each SMARTS independently and fail fast on invalid queries."""
+    patterns = {}
+    for name, smarts in TOXICOPHORE_SMARTS.items():
+        pattern = Chem.MolFromSmarts(smarts)
+        if pattern is None:
+            raise ValueError(f"Invalid SMARTS for {name}: {smarts}")
+        patterns[name] = pattern
+    return patterns
+
+
+def get_matched_toxicophore_patterns(mol, highlight_atoms, patterns):
+    """Return types with at least one complete match inside the highlighted atoms."""
+    if mol is None:
+        return []
+
+    highlight_set = set(highlight_atoms)
+    return [
+        name for name, pattern in patterns.items()
+        if any(
+            set(match).issubset(highlight_set)
+            for match in mol.GetSubstructMatches(pattern)
+        )
+    ]
+
+
+def plot(trained_model_weights_path, trained_classifier_weights_path, config, smiles, labels, localization_mode="final_layer"):
     """
     Modified visualization function for GraphConvNet model
     
@@ -140,6 +177,8 @@ def plot(trained_model_weights_path, trained_classifier_weights_path, config, sm
     # Process final layer
     pre_softmax, atom_outputs = model.write_to_fingerprint(atom_features, num_layers)
     atom_activations[num_layers] = atom_outputs.detach().numpy()
+    # Final-layer attribution matrix A^(L): (channels, atoms)
+    A_L = atom_activations[num_layers].T
     
     if not os.path.exists('clitox_figures'): 
         os.makedirs('clitox_figures')
@@ -186,22 +225,8 @@ def plot(trained_model_weights_path, trained_classifier_weights_path, config, sm
         print("Could not find last layer weights")
         return
 
-    # Define substructure SMARTS templates (for matching toxicity-related groups)
-    smarts_sulfur_aromatic = '[S]-[c]'  # Contains sulfur atom connected to aromatic ring
-    smarts_fused_aromatic = '[aR2]'#'[a]1[a][a][a][a][a]1'  # Fused aromatic rings (using naphthalene as example)
-    pattern_sulfur = Chem.MolFromSmarts(smarts_sulfur_aromatic)
-    pattern_fused = Chem.MolFromSmarts(smarts_fused_aromatic)
-
-    # Add new structural patterns
-    Sulfonate = '[#6]-S(=O)(=O)-[O,N]'
-    Aromatic_amine = '[#6]-[N;H2]'
-    Nitroarene = '[#6]-[N+](=O)[O-]'#'[#6]-[N;H1]-[#6]'
-    Usaturated_bond = '[#6]=[#6]-[C&$(C=O)]'
-    pattern_sulfur = Chem.MolFromSmarts(Sulfonate)
-    pattern_fused = Chem.MolFromSmarts(Aromatic_amine)
-    pattern_sulfur = Chem.MolFromSmarts(Nitroarene)
-    pattern_fused = Chem.MolFromSmarts(Usaturated_bond)
-
+    # Compile the six independent SMARTS patterns once.
+    toxicophore_patterns = compile_toxicophore_patterns()
 
     # Generate visualizations for each fingerprint dimension
     all_radii = range(config.fp_depth + 1)
@@ -213,17 +238,51 @@ def plot(trained_model_weights_path, trained_classifier_weights_path, config, sm
     for fp_ix in range(min(config.fp_length, last_layer_weights.shape[1])):
         print(f"FP {fp_ix} has linear regression coefficient {last_layer_weights[0, fp_ix]}")
         
-        # Collect activation values across all radii, radius = layer
-        combined_list = []
-        for radius in all_radii:
-            if radius in atom_activations:
-                fp_activations = atom_activations[radius][:, fp_ix]
-                combined_list += [(fp_activation, atom_ix, radius) 
-                                for atom_ix, fp_activation in enumerate(fp_activations)]
+        if localization_mode == "final_layer":
+            # Final-layer attribution-based localization
+            fp_activations = A_L[fp_ix]
+            combined_list = []
 
-        # Remove duplicates and sort by activation value
-        unique_list = remove_duplicates(combined_list, key_lambda=lambda x: x[0])
-        combined_list = sorted(unique_list, key=lambda x: -x[0])
+            for atom_ixs in array_rep['atom_list']:
+                atom_ixs = np.asarray(atom_ixs, dtype=np.int64)
+
+                if atom_ixs.size == 0:
+                    continue
+
+                # Select the group center within each molecule
+                center_ix = int(
+                    atom_ixs[np.argmax(fp_activations[atom_ixs])]
+                )
+
+                # Fixed neighborhood radius r = 3
+                combined_list.append(
+                    (fp_activations[center_ix], center_ix, 3)
+                )
+
+            combined_list = sorted(
+                combined_list, key=lambda x: -x[0]
+            )
+
+        elif localization_mode == "pooled":
+            # Collect activation values across all radii
+            combined_list = []
+            for radius in all_radii:
+                if radius in atom_activations:
+                    fp_activations = atom_activations[radius][:, fp_ix]
+                    combined_list += [
+                        (fp_activation, atom_ix, radius)
+                        for atom_ix, fp_activation
+                        in enumerate(fp_activations)
+                    ]
+
+            # Remove duplicates and sort by activation value
+            unique_list = remove_duplicates(
+                combined_list, key_lambda=lambda x: x[0]
+            )
+            combined_list = sorted(unique_list, key=lambda x: -x[0])
+
+        else:
+            raise ValueError(f"Unknown localization mode: {localization_mode}")
 
         # Generate multiple visualizations per fingerprint
         for fig_ix in range(min(num_figs_per_fp, len(combined_list))):
@@ -256,117 +315,24 @@ def plot(trained_model_weights_path, trained_classifier_weights_path, config, sm
 
             print(f"radius: {cur_radius}, atom list: {highlight_list_rdkit}, activation: {activation}")
             
-            # Check substructure matching (whether to include toxicity-related groups)
+            # Match all six patterns against the same predicted motif.
             mol = Chem.MolFromSmiles(mol_smiles)
-            has_sulfur_pattern = False
-            has_fused_pattern = False
-            has_sulfonate_pattern = False
-            has_aromatic_amine_pattern = False
-            has_nitroarene_pattern = False
-            has_unsaturated_bond_pattern = False
-            
-            if mol:
-                highlight_set = set(highlight_list_rdkit)
-                
-                # Check if sulfur connected to aromatic ring pattern is included
-                sulfur_matches = mol.GetSubstructMatches(pattern_sulfur)
-                for match in sulfur_matches:
-                    match_set = set(match)
-                    if match_set.issubset(highlight_set):  # Highlight completely contains pattern
-                        has_sulfur_pattern = True
-                        tox_cnt += 1
-                        break
-                
-                # Check if fused aromatic ring pattern is included
-                fused_matches = mol.GetSubstructMatches(pattern_fused)
-                for match in fused_matches:
-                    match_set = set(match)
-                    if match_set.issubset(highlight_set):  # Highlight completely contains pattern
-                        has_fused_pattern = True
-                        tox_cnt += 1
-                        break
+            matched_patterns = get_matched_toxicophore_patterns(
+                mol, highlight_list_rdkit, toxicophore_patterns
+            )
 
-                # Check if sulfonate ester pattern is included
-                sulfonate_matches = mol.GetSubstructMatches(pattern_sulfur)  # pattern_sulfur now is Sulfonate
-                for match in sulfonate_matches:
-                    match_set = set(match)
-                    if match_set.issubset(highlight_set):  # Highlight completely contains pattern
-                        has_sulfonate_pattern = True
-                        tox_cnt += 1
-                        break
-                
-                # Check if aromatic amine pattern is included
-                aromatic_amine_matches = mol.GetSubstructMatches(pattern_fused)  # pattern_fused now is Aromatic_amine
-                for match in aromatic_amine_matches:
-                    match_set = set(match)
-                    if match_set.issubset(highlight_set):  # Highlight completely contains pattern
-                        has_aromatic_amine_pattern = True
-                        tox_cnt += 1
-                        break
-                
-                # Check if nitroarene pattern is included
-                nitroarene_matches = mol.GetSubstructMatches(pattern_sulfur)  # pattern_sulfur now is Nitroarene
-                for match in nitroarene_matches:
-                    match_set = set(match)
-                    if match_set.issubset(highlight_set):  # Highlight completely contains pattern
-                        has_nitroarene_pattern = True
-                        tox_cnt += 1
-                        break
-                
-                # Check if unsaturated bond pattern is included
-                unsaturated_bond_matches = mol.GetSubstructMatches(pattern_fused)  # pattern_fused now is Usaturated_bond
-                for match in unsaturated_bond_matches:
-                    match_set = set(match)
-                    if match_set.issubset(highlight_set):  # Highlight completely contains pattern
-                        has_unsaturated_bond_pattern = True
-                        tox_cnt += 1
-                        break
-
-            
-            # Process filename
+            # Retain the original priority for routing each image into one folder.
             safe_label = str(mol_label) if mol_label is not None else 'None'
-            
-            # Determine save path based on matched patterns
-            if has_sulfur_pattern:
-                # Create sulfur pattern folder
-                sulfur_dir = 'clitox_figures/sulfur_pattern'
-                if not os.path.exists(sulfur_dir):
-                    os.makedirs(sulfur_dir)
-                filename = f"your_path/radius_{cur_radius}_motif_{fp_ix}_{safe_label}.svg"
-            elif has_fused_pattern:
-                # Create fused aromatic ring folder
-                fused_dir = 'clitox_figures/fused_pattern'
-                if not os.path.exists(fused_dir):
-                    os.makedirs(fused_dir)
-                filename = f"your_path/radius_{cur_radius}_motif_{fp_ix}_{safe_label}.svg"
-            elif has_sulfonate_pattern:
-                # Create sulfonate ester folder
-                sulfonate_dir = 'clitox_figures/sulfonate_pattern'
-                if not os.path.exists(sulfonate_dir):
-                    os.makedirs(sulfonate_dir)
-                filename = f"your_path/radius_{cur_radius}_motif_{fp_ix}_{safe_label}.svg"
-            elif has_aromatic_amine_pattern:
-                # Create aromatic amine folder
-                aromatic_amine_dir = 'clitox_figures/aromatic_amine_pattern'
-                if not os.path.exists(aromatic_amine_dir):
-                    os.makedirs(aromatic_amine_dir)
-                filename = f"your_path/radius_{cur_radius}_motif_{fp_ix}_{safe_label}.svg"
-            elif has_nitroarene_pattern:
-                # Create nitroarene folder
-                nitroarene_dir = 'clitox_figures/nitroarene_pattern'
-                if not os.path.exists(nitroarene_dir):
-                    os.makedirs(nitroarene_dir)
-                filename = f"your_path/radius_{cur_radius}_motif_{fp_ix}_{safe_label}.svg"
-            elif has_unsaturated_bond_pattern:
-                # Create unsaturated bond folder
-                unsaturated_bond_dir = 'clitox_figures/unsaturated_bond_pattern'
-                if not os.path.exists(unsaturated_bond_dir):
-                    os.makedirs(unsaturated_bond_dir)
-                filename = f"your_path/radius_{cur_radius}_motif_{fp_ix}_{safe_label}.svg"
-            else:
-                # Default folder
-                filename = f"your_path/radius_{cur_radius}_motif_{fp_ix}_{safe_label}.svg"
-            
+            save_dir = 'clitox_figures'
+            if matched_patterns:
+                save_dir = os.path.join(save_dir, f"{matched_patterns[0]}_pattern")
+            os.makedirs(save_dir, exist_ok=True)
+
+            # Include fig_ix so distinct visualizations are not overwritten.
+            filename = os.path.join(
+                save_dir,
+                f"radius_{cur_radius}_motif_{fp_ix}_{safe_label}_fig_{fig_ix}.svg"
+            )
 
             # Draw molecule and highlight active regions
             draw_molecule_with_highlights(
@@ -374,8 +340,16 @@ def plot(trained_model_weights_path, trained_classifier_weights_path, config, sm
                 smiles[most_activating_mol_ix],
                 highlight_atoms=highlight_list_rdkit)
             
-            cnt+=1
-        print(f"Total images: {cnt}, Toxic images: {tox_cnt}...")
+            # Count each successfully drawn image once, even with multiple matches.
+            cnt += 1
+            if matched_patterns:
+                tox_cnt += 1
+
+        coverage = tox_cnt / cnt if cnt else 0.0
+        print(
+            f"Total images: {cnt}, Toxic images: {tox_cnt}, "
+            f"Toxicophore coverage: {coverage:.2%}"
+        )
             
 # Function to draw indices
 def draw_molecule_with_atom_indices(smiles, filename="with_indices.png", size=(450, 450)):
@@ -442,5 +416,12 @@ if __name__ == "__main__":
 
     trained_model_weights_path = "your_model_weight_path/graphconv_best_clitox.pt"
     trained_classifier_weights_path = "your_head_weight_path/classifier_besta_clitox.pt"
-    plot(trained_model_weights_path, trained_classifier_weights_path, config, selected_smiles, selected_labels)
+    plot(
+        trained_model_weights_path,
+        trained_classifier_weights_path,
+        config,
+        selected_smiles,
+        selected_labels,
+        localization_mode="final_layer"  # "final_layer" or "pooled"
+    )
 
