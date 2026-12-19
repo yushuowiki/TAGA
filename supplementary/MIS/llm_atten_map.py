@@ -26,7 +26,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig, BitsAn
 from dataclasses import dataclass, field
 from typing import Dict, Optional
 
-from train.train import LazySupervisedGraphDataset, DataCollatorForSupervisedDataset
+from utils import conversation as conversation_lib
 from utils.utils import tokenizer_graph_token, disable_torch_init, get_model_name_from_path
 from model.builder import load_pretrained_model
 
@@ -55,6 +55,7 @@ class DataArguments:
     batch_size: int = field(default=4)
     temperature: int = field(default=0.0)
     cache_dir: Optional[str] = field(default=None, metadata={"help": "cache_dir"})
+    conv_mode: str = "v1"
 
 
 # Add this function to parse arguments
@@ -71,6 +72,7 @@ def parse_args():
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--temperature", type=float, default=0.0) 
     parser.add_argument("--cache_dir", type=str,default="./cache")
+    parser.add_argument("--conv_mode", type=str, default="v1")
   
     
     args = parser.parse_args()
@@ -86,34 +88,106 @@ def parse_args():
         batch_size=args.batch_size,
         temperature=args.temperature,
         cache_dir=args.cache_dir,
+        conv_mode=args.conv_mode,
     )
     
     return data_args
 
-# Create dataset and collator for supervised fine-tuning
-def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
-                                data_args) -> Dict:
-    train_dataset = LazySupervisedGraphDataset(tokenizer=tokenizer,
-                                data_args=data_args)
-    data_collator = DataCollatorForSupervisedDataset(tokenizer=tokenizer)
-    return dict(train_dataset=train_dataset,
-                eval_dataset=None,
-                data_collator=data_collator)
+# old
+# # Create dataset and collator for supervised fine-tuning
+# def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
+#                                 data_args) -> Dict:
+#     train_dataset = LazySupervisedGraphDataset(tokenizer=tokenizer,
+#                                 data_args=data_args)
+#     data_collator = DataCollatorForSupervisedDataset(tokenizer=tokenizer)
+#     return dict(train_dataset=train_dataset,
+#                 eval_dataset=None,
+#                 data_collator=data_collator)
+
+# def get_dataloader(tokenizer):
+#     data_module = make_supervised_data_module(tokenizer=tokenizer,
+#                                               data_args=data_args)
+#     dataset = data_module["train_dataset"]
+#     collator = data_module["data_collator"]
+
+#     dl = DataLoader(
+#         dataset,
+#         batch_size=data_args.batch_size,
+#         shuffle=False,
+#         collate_fn=collator
+#     )
+#     return dl
 
 def get_dataloader(tokenizer):
-    data_module = make_supervised_data_module(tokenizer=tokenizer,
-                                              data_args=data_args)
-    dataset = data_module["train_dataset"]
-    collator = data_module["data_collator"]
+    data_path = (
+        f"./dataset/{data_args.use_dataset}/"
+        f"{data_args.use_dataset}_test.jsonl"
+    )
 
-    dl = DataLoader(
+    with open(data_path, "r", encoding="utf-8") as f:
+        test_data = [json.loads(line) for line in f if line.strip()]
+
+    dataset = []
+
+    for sample_id, sample in enumerate(test_data):
+        conv = conversation_lib.conv_templates[
+            data_args.conv_mode
+        ].copy()
+
+        for turn in sample["conversations"]:
+            if turn["from"] == "human":
+                value = turn["value"]
+                if isinstance(value, list):
+                    value = value[0] if value else ""
+                conv.append_message(conv.roles[0], value)
+
+        conv.append_message(conv.roles[1], None)
+
+        input_ids = tokenizer_graph_token(
+            conv.get_prompt(),
+            tokenizer,
+            return_tensors="pt"
+        )
+
+        dataset.append({
+            "sample_id": sample_id,
+            "input_ids": input_ids,
+            "smiles": sample["smiles"]
+        })
+
+    def collate_fn(batch):
+        pad_id = tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = tokenizer.eos_token_id
+
+        lengths = torch.tensor([
+            len(x["input_ids"]) for x in batch
+        ])
+
+        input_ids = torch.nn.utils.rnn.pad_sequence(
+            [x["input_ids"] for x in batch],
+            batch_first=True,
+            padding_value=pad_id
+        )
+
+        attention_mask = (
+            torch.arange(input_ids.shape[1])[None, :]
+            < lengths[:, None]
+        )
+
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "smiles": [x["smiles"] for x in batch],
+            "sample_ids": [x["sample_id"] for x in batch]
+        }
+
+    return DataLoader(
         dataset,
         batch_size=data_args.batch_size,
         shuffle=False,
-        collate_fn=collator
+        collate_fn=collate_fn
     )
-    return dl
-
 def generate_avg_attn(model, dataloader, tokenizer, device):
     if isinstance(device, str):
         device = torch.device(device)
@@ -179,7 +253,16 @@ def generate_avg_attn(model, dataloader, tokenizer, device):
                     pad_mask[cur_pos + back_len:] = True
                 # apply mask: set attention to padding positions to 0
                 all_attn[i, :, pad_mask] = 0
-            yield all_attn.cpu()
+            yield {
+                "attention": all_attn.cpu(),
+                "smiles": batch["smiles"],
+                "sample_ids": batch["sample_ids"],
+                "input_ids": batch["input_ids"].cpu(),
+                "graph_starts": [
+                    get_node_start_index(batch, i)[0]
+                    for i in range(len(batch["smiles"]))
+                ]
+            }
 
 # Save function (modified to save list of tensor)
 def save_attentions_by_chunk(model, dataloader, tokenizer, save_dir=ATTN_SAVE_DIR, save_chunk=SAVE_CHUNK, device=DEVICE):
@@ -532,78 +615,187 @@ def visualize_batch_specific_with_indices(batch, attn_batch, out_dir=ATTN_SAVE_D
         plt.close()
         print(f"[visualize] saved {out_path}")
 
-def main(save_only=False, visualize_only=False, max_save_batches=None, max_visual_chunks=None):
-    global data_args, batch_counter, attention_cache
+def main(save_only=False, visualize_only=False,
+         max_save_batches=None, max_visual_chunks=None):
+
+    global data_args, ATTN_SAVE_DIR
+
     data_args = parse_args()
 
-    # device
-    device = select_device(0) 
-    
-    # Model
-    disable_torch_init()
-
-    model_path = os.path.expanduser(data_args.model_path)
-    model_name = get_model_name_from_path(model_path)
-    tokenizer, model, _ = load_pretrained_model(
-        model_path, data_args.model_base, model_name,
-        load_8bit=data_args.load_8bit, load_4bit=data_args.load_4bit,
-        cache_dir=data_args.cache_dir, mm_encoder_cfg=None, device_map="auto"
+    # Set conversation template
+    conversation_lib.default_conversation = (
+        conversation_lib.conv_templates[data_args.conv_mode]
     )
 
-    model = model.float().to(device)
-    # model = model.to(torch.bfloat16)
-    # Sampling 
-    batch_size = data_args.batch_size
-    
-    dataloader = get_dataloader(tokenizer)
-    print("DataLoader ready.")
+    # Set output directory
+    ATTN_SAVE_DIR = (
+        f"./{data_args.use_task}_{data_args.use_dataset}_viz"
+    )
+    os.makedirs(ATTN_SAVE_DIR, exist_ok=True)
 
-    # optional limited dataloader for saving
-    if max_save_batches is not None:
-        import itertools
-        dataloader_for_save = (b for i, b in enumerate(dataloader) if i < max_save_batches)
-    else:
-        dataloader_for_save = dataloader
-
-    # load smiles *_test.jsonl file
-    print("Loading test data from *_test.jsonl...")
-    # with open("./dataset/clintox/clintox_test.jsonl", "r") as f:
-    with open("./dataset/qm9/qm9_test.jsonl", "r") as f:
-        test_data = [json.loads(line) for line in f]
-    print(f"Loaded {len(test_data)} test samples.")
-
+    # STEP 1: Save attentions
     if not visualize_only:
-        print("STEP 1: Saving attentions by chunk ...") 
-        save_attentions_by_chunk(model, dataloader_for_save, tokenizer, save_dir=ATTN_SAVE_DIR, save_chunk=SAVE_CHUNK, device=DEVICE)
+
+        # Select device
+        device = select_device(0)
+
+        # Load model
+        disable_torch_init()
+
+        model_path = os.path.expanduser(data_args.model_path)
+        model_name = get_model_name_from_path(model_path)
+
+        tokenizer, model, _ = load_pretrained_model(
+            model_path,
+            data_args.model_base,
+            model_name,
+            load_8bit=data_args.load_8bit,
+            load_4bit=data_args.load_4bit,
+            cache_dir=data_args.cache_dir,
+            mm_encoder_cfg=None,
+            device_map="auto"
+        )
+
+        if not (data_args.load_8bit or data_args.load_4bit):
+            model = model.float().to(device)
+        else:
+            device = model.get_input_embeddings().weight.device
+
+        model.eval()
+
+        # Load independent test dataset
+        dataloader = get_dataloader(tokenizer)
+        print("DataLoader ready.")
+
+        # Avoid mixing old and new attention caches
+        if any(
+            f.endswith(".pth")
+            for f in os.listdir(ATTN_SAVE_DIR)
+        ):
+            raise RuntimeError(
+                "Existing attention cache found. "
+                "Please use a clean directory before saving."
+            )
+
+        # Optional limited dataloader
+        if max_save_batches is not None:
+            import itertools
+
+            dataloader_for_save = itertools.islice(
+                dataloader, max_save_batches
+            )
+        else:
+            dataloader_for_save = dataloader
+
+        print("STEP 1: Saving attentions by chunk ...")
+
+        save_attentions_by_chunk(
+            model,
+            dataloader_for_save,
+            tokenizer,
+            save_dir=ATTN_SAVE_DIR,
+            save_chunk=SAVE_CHUNK,
+            device=device
+        )
+
         print("STEP 1 done.")
 
+    # STEP 2: Visualize saved attentions
     if not save_only:
-        print("STEP 2: Visualizing saved attentions (random 5 per batch) ...")
+
+        print("STEP 2: Visualizing saved attentions ...")
+
+        # Load test data only for SMILES verification
+        test_path = (
+            f"./dataset/{data_args.use_dataset}/"
+            f"{data_args.use_dataset}_test.jsonl"
+        )
+
+        with open(test_path, "r", encoding="utf-8") as f:
+            test_data = [
+                json.loads(line)
+                for line in f
+                if line.strip()
+            ]
+
         saved_iter = iter_saved_attentions(ATTN_SAVE_DIR)
-        # create a fresh data iterator to ensure same order
-        data_iter = iter(get_dataloader(tokenizer))
 
-        chunk_count = 0
-        sample_counter = 0  # Global sample offset tracker
-        for attn_batch in saved_iter:
-            chunk_count += 1
-            if max_visual_chunks is not None and chunk_count > max_visual_chunks:
+        for chunk_count, record in enumerate(
+            saved_iter, start=1
+        ):
+
+            if (
+                max_visual_chunks is not None
+                and chunk_count > max_visual_chunks
+            ):
                 break
 
-            try:
-                batch = next(data_iter)
-            except StopIteration:
-                print("[main] data loader exhausted before attention files; stopping.")
-                break
+            # Read attention and corresponding metadata
+            if not isinstance(record, dict):
+                raise RuntimeError(
+                    "Old attention format. "
+                    "Please regenerate the attention cache."
+                )
 
-            # attn_batch is (B, L, T, T)
+            attn_batch = record["attention"]
+
+            batch = {
+                "smiles": record["smiles"],
+                "sample_ids": record["sample_ids"],
+                "input_ids": record["input_ids"],
+                "graph_starts": record["graph_starts"]
+            }
+
+            sample_ids = batch["sample_ids"]
             B = attn_batch.shape[0]
-            # visualize_batch_random5(batch, attn_batch, out_dir=ATTN_SAVE_DIR, batch_id=chunk_count, test_data=test_data, sample_offset=sample_counter)
-            # visualize_batch_specific(batch, attn_batch, out_dir=ATTN_SAVE_DIR, batch_id=chunk_count, test_data=test_data, sample_offset=sample_counter)
-            visualize_batch_specific_more(batch, attn_batch, out_dir=ATTN_SAVE_DIR, batch_id=chunk_count, test_data=test_data, sample_offset=sample_counter)
-            sample_counter += B  # Update global offset for next batch
-        print("STEP 2 done.")
 
+            # Verify batch alignment
+            if not (
+                B == len(sample_ids)
+                == len(batch["smiles"])
+                == len(batch["input_ids"])
+                == len(batch["graph_starts"])
+            ):
+                raise RuntimeError(
+                    "Attention and sample metadata mismatch."
+                )
+
+            # Verify SMILES using original test-file indices
+            for i, sample_id in enumerate(sample_ids):
+
+                if not 0 <= sample_id < len(test_data):
+                    raise IndexError(
+                        f"Invalid sample index: {sample_id}"
+                    )
+
+                if (
+                    batch["smiles"][i]
+                    != test_data[sample_id]["smiles"]
+                ):
+                    raise RuntimeError(
+                        f"SMILES mismatch at sample {sample_id}"
+                    )
+
+            # Ensure compatibility with existing visualizer
+            sample_offset = sample_ids[0]
+
+            if sample_ids != list(
+                range(sample_offset, sample_offset + B)
+            ):
+                raise RuntimeError(
+                    "Non-contiguous sample indices."
+                )
+
+            visualize_batch_specific_more(
+                batch,
+                attn_batch,
+                out_dir=ATTN_SAVE_DIR,
+                batch_id=chunk_count,
+                test_data=test_data,
+                sample_offset=sample_offset
+            )
+
+        print("STEP 2 done.")
 def select_device(preferred_device_id=1):
     if not torch.cuda.is_available():
         print("CUDA is not available, using CPU")
@@ -627,4 +819,4 @@ def select_device(preferred_device_id=1):
     return selected_device
 
 if __name__ == "__main__":
-    main(save_only=False, visualize_only=True, max_save_batches=None, max_visual_chunks=None)
+    main(save_only=False, visualize_only=False, max_save_batches=None, max_visual_chunks=None)
