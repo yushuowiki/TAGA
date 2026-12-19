@@ -67,6 +67,9 @@ class Conversation:
                 if message:
                     if type(message) is tuple:
                         message, _, _ = message
+                    # Handle case where message is a list
+                    if type(message) is list:
+                        message = message[0] if message else ""
                     ret += role + message + self.sep
                 else:
                     ret += role
@@ -108,87 +111,6 @@ class Conversation:
 
     def append_message(self, role, message):
         self.messages.append([role, message])
-    #
-    # def get_images(self, return_pil=False):
-    #     images = []
-    #     for i, (role, msg) in enumerate(self.messages[self.offset:]):
-    #         if i % 2 == 0:
-    #             if type(msg) is tuple:
-    #                 import base64
-    #                 from io import BytesIO
-    #                 from PIL import Image
-    #                 msg, image, image_process_mode = msg
-    #                 if image_process_mode == "Pad":
-    #                     def expand2square(pil_img, background_color=(122, 116, 104)):
-    #                         width, height = pil_img.size
-    #                         if width == height:
-    #                             return pil_img
-    #                         elif width > height:
-    #                             result = Image.new(pil_img.mode, (width, width), background_color)
-    #                             result.paste(pil_img, (0, (width - height) // 2))
-    #                             return result
-    #                         else:
-    #                             result = Image.new(pil_img.mode, (height, height), background_color)
-    #                             result.paste(pil_img, ((height - width) // 2, 0))
-    #                             return result
-    #                     image = expand2square(image)
-    #                 elif image_process_mode in ["Default", "Crop"]:
-    #                     pass
-    #                 elif image_process_mode == "Resize":
-    #                     image = image.resize((336, 336))
-    #                 else:
-    #                     raise ValueError(f"Invalid image_process_mode: {image_process_mode}")
-    #                 max_hw, min_hw = max(image.size), min(image.size)
-    #                 aspect_ratio = max_hw / min_hw
-    #                 max_len, min_len = 800, 400
-    #                 shortest_edge = int(min(max_len / aspect_ratio, min_len, min_hw))
-    #                 longest_edge = int(shortest_edge * aspect_ratio)
-    #                 W, H = image.size
-    #                 if longest_edge != max(image.size):
-    #                     if H > W:
-    #                         H, W = longest_edge, shortest_edge
-    #                     else:
-    #                         H, W = shortest_edge, longest_edge
-    #                     image = image.resize((W, H))
-    #                 if return_pil:
-    #                     images.append(image)
-    #                 else:
-    #                     buffered = BytesIO()
-    #                     image.save(buffered, format="PNG")
-    #                     img_b64_str = base64.b64encode(buffered.getvalue()).decode()
-    #                     images.append(img_b64_str)
-    #     return images
-
-    # def to_gradio_chatbot(self):
-    #     ret = []
-    #     for i, (role, msg) in enumerate(self.messages[self.offset:]):
-    #         if i % 2 == 0:
-    #             if type(msg) is tuple:
-    #                 import base64
-    #                 from io import BytesIO
-    #                 msg, image, image_process_mode = msg
-    #                 max_hw, min_hw = max(image.size), min(image.size)
-    #                 aspect_ratio = max_hw / min_hw
-    #                 max_len, min_len = 800, 400
-    #                 shortest_edge = int(min(max_len / aspect_ratio, min_len, min_hw))
-    #                 longest_edge = int(shortest_edge * aspect_ratio)
-    #                 W, H = image.size
-    #                 if H > W:
-    #                     H, W = longest_edge, shortest_edge
-    #                 else:
-    #                     H, W = shortest_edge, longest_edge
-    #                 image = image.resize((W, H))
-    #                 buffered = BytesIO()
-    #                 image.save(buffered, format="JPEG")
-    #                 img_b64_str = base64.b64encode(buffered.getvalue()).decode()
-    #                 img_str = f'<img src="data:image/png;base64,{img_b64_str}" alt="user upload image" />'
-    #                 msg = img_str + msg.replace('<image>', '').strip()
-    #                 ret.append([msg, None])
-    #             else:
-    #                 ret.append([msg, None])
-    #         else:
-    #             ret[-1][-1] = msg
-    #     return ret
 
     def copy(self):
         return Conversation(
@@ -384,6 +306,28 @@ conv_llava_v1_mmtag = Conversation(
     version="v1_mmtag",
 )
 
+# add llm qwen2.5
+conv_qwen = Conversation(
+    system="You are a helpful assistant.",  
+    roles=("<|im_start|>user\n", "<|im_start|>assistant\n"),
+    messages=(),
+    offset=0,
+    sep_style=SeparatorStyle.MPT,  
+    sep="<|im_end|>\n",
+    version="qwen",
+)
+
+# add llm llama 3
+conv_llama_3 = Conversation(
+    system="<|start_header_id|>system<|end_header_id|>\n\nA chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions.",
+    roles=("<|start_header_id|>user<|end_header_id|>\n\n", "<|start_header_id|>assistant<|end_header_id|>\n\n"),
+    version="llama_3",
+    messages=(),
+    offset=0,
+    sep_style=SeparatorStyle.MPT,
+    sep="<|eot_id|>",  
+)
+
 default_conversation = conv_vicuna_v0
 conv_templates = {
     "default": conv_vicuna_v0,
@@ -401,6 +345,9 @@ conv_templates = {
     "llava_llama_2": conv_llava_llama_2,
     "llaga_llama_2": conv_llaga_llama_2,
     "mpt": conv_mpt,
+    "qwen": conv_qwen, # qwen-gnerate-by-mpt
+    "llama_3": conv_llama_3, # qwen-gnerate-by-llama3
+
 }
 
 
