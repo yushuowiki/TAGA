@@ -17,47 +17,6 @@ TAGA contains three components:
 
 The framework is evaluated on molecular graph classification, property regression, and molecule caption generation. 
 
-## 🗂️ Code Structure
-
-```text
-Mol2Token/
-├── assets/
-│   └── framework.png          # TAGA framework overview
-├── rebuttle/
-│   ├── LLM_prompt.md          # LLM input format
-│   ├── motif_partioning.py    # Post-hoc motif partition analysis
-│   ├── overlap_ratio.py       # Motif-overlap analysis
-│   ├── proof.md               # Theoretical analysis of AEG
-│   └── MIS/
-│       ├── cls_atten.sh       # Classification interaction analysis
-│       ├── rg_atten.sh        # Regression interaction analysis
-│       └── llm_atten_map.py   # LLM attention-map analysis
-├── model/
-│   ├── llaga_arch.py          # Graph-token integration and AEG
-│   ├── builder.py             # Model loading
-│   └── graph_encoder/
-│       ├── neuralFP.py        # Graph encoder
-│       └── neuralfingerprint/ # Neural fingerprint implementation
-├── train/
-│   ├── train.py               # Training pipeline
-│   ├── train_mem.py           # Memory-efficient training entry point
-│   └── llaga_trainer.py       # Trainer
-├── eval/
-│   ├── moleculenet_classification.py  # Classification evaluation
-│   ├── qm9_regression.py              # QM9 regression evaluation
-│   ├── lipo_regression.py             # Lipophilicity regression evaluation
-│   ├── pc_regression.py               # Physical-chemistry regression evaluation
-│   └── chebi20_caption.py             # Molecule caption evaluation
-├── scripts/
-│   ├── my_train.sh            # Configurable single training run
-│   ├── run_all_cls.sh         # Classification training and evaluation
-│   ├── run_qm9.sh             # QM9 training and evaluation
-│   ├── run_pc.sh              # Physical-chemistry training and evaluation
-│   ├── run_chebi20.sh         # ChEBI-20 training and evaluation
-│   └── eval_all.sh            # Classification evaluation
-├── llm_ckpt/                  # Base LLM checkpoints
-└── checkpoints/               # TAGA checkpoints
-```
 
 ## 🧪 Datasets
 
@@ -75,6 +34,31 @@ Property-prediction datasets use an 80/10/10 scaffold split. In the molecular ex
 ## 🚀 Quick Start
 
 Run all commands from the repository root. Place the base LLM checkpoint under `llm_ckpt/` and prepare each task dataset as JSONL files under `dataset/<dataset>/` before training or evaluation.
+
+### Environment Preparation
+```
+# create a new environment
+conda create -n taga python=3.10
+conda activate taga
+
+# install pytorch. Modify the command to align with your own CUDA version.
+pip3 install torch  --index-url https://download.pytorch.org/whl/cu118
+
+# install related libraries
+pip install -r requirements.txt
+
+# install flash-attn
+pip install flash-attn --no-build-isolation
+
+# install pyg
+pip install torch_geometric
+pip install pyg_lib torch_scatter torch_sparse torch_cluster torch_spline_conv -f https://data.pyg.org/whl/torch-2.1.0+cu118.html
+```
+
+### Data Preparation
+You can prepare the datasets by referring to [TAGLAS](https://github.com/JiaruiFeng/TAGLAS).
+We are also working on releasing the preprocessed datasets.
+
 
 ### Classification
 
