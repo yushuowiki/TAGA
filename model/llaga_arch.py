@@ -1,5 +1,4 @@
-#    Copyright 2023 Haotian Liu
-#
+#    Copyright 2026 Guchun liu
 #    Licensed under the Apache License, Version 2.0 (the "License");
 #    you may not use this file except in compliance with the License.
 #    You may obtain a copy of the License at
@@ -156,28 +155,31 @@ class LlagaMetaForCausalLM(ABC):
         # merge scores and features
         fp_fusion_mode = getattr(self.config, 'fp_fusion_mode', 'none')
 
-        # aeg
+        # AEG
         if fp_fusion_mode == 'adaptive_entropy':
             # softmax(x)
             fp_probs = torch.softmax(fp_score, dim=-1)  # [1, c]
 
             # H = -sum(p * log(p))
             log_probs = torch.log(fp_probs + 1e-10)
-            entropy = -(fp_probs * log_probs).sum(dim=-1, keepdim=True)  # [1]
+            entropy = -(fp_probs * log_probs).sum(dim=-1, keepdim=True)
 
             # max_entropy
-            max_entropy = torch.log(torch.tensor(fp_probs.shape[-1], dtype=torch.float, device=fp_score.device))
+            c = fp_probs.shape[-1]
+            max_entropy = torch.log(
+                torch.tensor(c, dtype=torch.float, device=fp_score.device)
+            )
 
             # gate
-            gate = (1.0 - entropy / max_entropy).clamp(0, 1)  # [1]
+            gate = (1.0 - entropy / max_entropy).clamp(0, 1)
 
             # weights
-            weights = fp_probs.unsqueeze(-1)  # [c, 1]
+            weights = fp_probs.unsqueeze(-1)
             weighted_features = fp_features * weights
 
             # gate weighted features
-            gate = gate.unsqueeze(-1)  # [1, 1]
-            fp_features = gate * weighted_features + (1 - gate) * fp_features
+            gate = gate.unsqueeze(-1)
+            fp_features = gate * weighted_features + (1 - gate) * fp_features / c
 
         # ======================================  ablation study ======================================
         # Multi-functional group weighted
